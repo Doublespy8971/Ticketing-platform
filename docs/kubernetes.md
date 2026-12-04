@@ -72,10 +72,16 @@ make k8s-forward-stop
 make k8s-logs SERVICE=inventory-service
 make k8s-redeploy SERVICE=inventory-service
 
-# 8. Reset namespace (deletes all pods, PVCs, Secrets, Jobs; keeps k3d cluster and cached images)
+# 9. Verify Kafka outage resilience across 15s, 60s, and 150s outages
+make k8s-outage-probe
+
+# 10. Regression guard (60s Kafka outage, fails if any pod restarts; run after changes to notification-service or Kafka manifests)
+make k8s-outage-guard
+
+# 11. Reset namespace (deletes all pods, PVCs, Secrets, Jobs; keeps k3d cluster and cached images)
 make k8s-down
 
-# 9. Destroy the k3d cluster completely
+# 12. Destroy the k3d cluster completely
 make k8s-destroy
 ```
 
@@ -238,3 +244,4 @@ make e2e-k8s
 - **Transient `/actuator/health` 503 on `gateway-service` immediately after cold boot**: Because `gateway-service` has no blocking Redis initContainer (deliberate fail-open design), its aggregate `/actuator/health` endpoint (checked by `PreflightExtension.beforeAll`) may briefly report `503 DOWN` for a few seconds right after `make k8s-up` if Lettuce's initial Redis connection check runs while `redis-0` is finishing boot, even though `/actuator/health/readiness` is `200 UP`. Waiting a few seconds resolves it cleanly.
 - **Initial cold boot time**: On a brand-new cluster without cached infra images, `make k8s-up` imports local images and initializes Kafka KRaft + 15 topics + Flyway migrations across 3 databases, taking ~3–6 minutes depending on host CPU load. Subsequent resets (`make k8s-down && K8S_SKIP_BUILD=1 make k8s-up`) are faster because k3d retains imported images.
 - **Docker VM limit overcommit warning on 8 GiB laptops**: The sum of local overlay container memory limits (`6,400 MiB`) exceeds `75%` of a `7,937 MiB` Docker VM, producing a preflight warning in `scripts/k8s-cluster.sh`. Actual measured idle usage is ~`2.1 GiB` for the `ticketing` namespace (~`3.8 GiB` total across all 3 k3d nodes).
+- **Historical `notification-service` counter reset in `S8`/`S13` during `make e2e-k8s-chaos` (`2026-11-26`)**: An earlier run of `make e2e-k8s-chaos` (`2026-11-26T10:33:45Z`, prior to commit `704c398` which added partition watching, rate-limited missing-topic handling, and partition-assignment readiness) failed invariant `I8` in `S8` and `S13` because `notification-service` in-memory counters reset (`order.confirmed` `sent`: before=41, after=30; `order.cancelled` `sent`: before=9, after=0) while Kafka was stopped for 15s. Controlled outage reproduction via `make k8s-outage-probe` (scaling `statefulset/kafka` to 0 for `15s`, `60s`, and `150s` with 20 `order.confirmed` events per cycle) did **not** reproduce any pod restart across all three durations: all pods remained at `restarts: 0 -> 0` (`UID_CHANGED=False`, `LAST_STATE=none`), `notification-service` stayed at `8Mi–9Mi` memory (128Mi limit), node pressure conditions remained `False`, `readinessProbe` (`/ready`) returned HTTP `503` during outages without triggering `livenessProbe` (`/health`), and metrics monotonically progressed `0 -> 20 -> 40 -> 60` with `lag=0` after each recovery. Classified as Branch E (transient or fixed by the consumer/partition-watch hardening in `704c398`); no service code workaround was invented. **Regression guard**: run `make k8s-outage-guard` (the 60-second variant of `scripts/k8s-outage-probe.sh` that fails non-zero if any non-Kafka pod restarts) after any change to `notification-service` or the Kafka manifests.

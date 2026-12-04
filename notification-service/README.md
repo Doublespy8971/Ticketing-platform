@@ -235,3 +235,30 @@ With the supporting infrastructure running (`make infra-up`):
 ```bash
 make smoke-notification
 ```
+
+### Kubernetes Outage Regression Guard
+Run `make k8s-outage-guard` after any changes to `notification-service` or the Kafka manifests (requires `make k8s-up` and `make k8s-forward`):
+```bash
+make k8s-outage-guard
+```
+This runs the 60-second variant of `scripts/k8s-outage-probe.sh` (`OUTAGE_DURATIONS=60 FAIL_ON_RESTART=1`), stops `statefulset/kafka` for 60s, produces 20 `order.confirmed` events upon broker recovery, verifies lag reaches 0 and readiness recovers, and fails non-zero if any non-Kafka pod restarts.
+
+---
+
+## 9. Broker Outage Behavior (Measured on Kubernetes)
+
+Controlled outage behavior measured via `make k8s-outage-probe` (scaling `statefulset/kafka` to `0` for `15s`, `60s`, and `150s` and producing 20 `order.confirmed` events to `order.events` after broker recovery):
+
+- **During a `15s`, `60s`, or `150s` Kafka broker outage**:
+  - `notification-service` does **not** exit or crash. `FetchMessage` dial/connection errors are logged at `WARN` (`"Transient Kafka fetch error, backing off"`) with exponential backoff capped at `10s` (`500ms -> 1s -> 2s -> 4s -> 8s -> 10s`), continuing across the full 150s outage window.
+  - `/ready` returns HTTP `503 DOWN` (`Readiness probe failed: HTTP probe failed with statuscode: 503` recorded in Kubernetes pod events), removing the pod from Service endpoints while leaving `/health` (livenessProbe) returning HTTP `200 UP` so Kubernetes does **not** restart the pod.
+  - Measured memory usage remained `8Mi`–`9Mi` (under the `64Mi` request / `128Mi` limit), with zero OOM or node pressure events (`MemoryPressure=False`, `DiskPressure=False`, `PIDPressure=False`).
+  - As soon as `kafka-0` returns, `kafka-go` re-discovers and re-subscribes all 12 partitions of `order.events` (`"Discovered and assigned partitions for Kafka topic"`), `/ready` flips back to HTTP `200 UP`, consumer group `notification-service-order-cg` converges to `12` active partition assignments with `lag=0`, and in-memory metrics remain strictly monotonic (`0 -> 20 -> 40 -> 60` `order.confirmed` `sent` events across the three cycles, `0 -> 0` pod restarts).
+
+---
+
+## 10. Known Issues
+
+- **Historical `S8`/`S13` `I8` counter reset during an earlier `make e2e-k8s-chaos` run (`2026-11-26T10:33:45Z`)**:
+  - **Symptom**: Scenarios `S8` (15s Kafka stop) and `S13` failed invariant `I8` because `notification-service` in-memory Prometheus counters reset (`order.confirmed` `sent`: before=41, after=30; `order.cancelled` `sent`: before=9, after=0) while Kafka was stopped for 15s, indicating the pod restarted during that outage run.
+  - **Root-Cause Classification (Branch E)**: That failure occurred prior to commit `704c398` (partition watching, missing-topic warning rate-limiting, and partition-assignment readiness). Controlled reproduction on the current codebase (`make k8s-outage-probe` for `15s`, `60s`, and `150s` with 20 events per cycle) produced **zero** restarts (`0 -> 0`, `UID_CHANGED=False`, `LAST_STATE=none`) across all pods and all three durations. Because no restart reproduces under controlled outage testing, no workaround was added to the service; `make k8s-outage-guard` is in place as the regression check after changes to `notification-service` or Kafka manifests.

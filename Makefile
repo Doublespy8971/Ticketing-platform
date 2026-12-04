@@ -15,7 +15,7 @@ CAFFEINATE := $(shell command -v caffeinate >/dev/null 2>&1 && echo "caffeinate 
         load-flash load-journey load-all load-fresh load-report load-audit jvm-check \
         load-preflight load-breakpoint-hold load-breakpoint-journey load-breakpoint \
         load-steady load-sustained load-sustained-x3 load-soak \
-        k8s-lint k8s-images k8s-secrets k8s-up k8s-status k8s-forward k8s-forward-stop k8s-logs k8s-down k8s-destroy k8s-redeploy
+        k8s-lint k8s-images k8s-secrets k8s-up k8s-status k8s-forward k8s-forward-stop k8s-logs k8s-down k8s-destroy k8s-redeploy k8s-outage-probe k8s-outage-guard
 
 infra-up:
 	@test -f infra/.env || cp infra/.env.example infra/.env
@@ -318,6 +318,12 @@ k8s-destroy:
 k8s-redeploy:
 	@test -n "$(SERVICE)" || (echo "Usage: make k8s-redeploy SERVICE=<service-name>" >&2; exit 1)
 	bash scripts/k8s-redeploy.sh "$(SERVICE)"
+
+k8s-outage-probe:
+	bash scripts/k8s-outage-probe.sh
+
+k8s-outage-guard:
+	OUTAGE_DURATIONS=60 FAIL_ON_RESTART=1 bash scripts/k8s-outage-probe.sh
 
 
 
