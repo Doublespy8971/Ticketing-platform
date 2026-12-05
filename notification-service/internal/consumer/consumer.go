@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,8 +24,67 @@ type MessageReader interface {
 	Close() error
 }
 
+// TopicChecker verifies whether a Kafka topic exists and returns its partition count.
+// Returning (0, nil) or (0, kafka.UnknownTopicOrPartition) indicates the topic does not exist yet.
+type TopicChecker interface {
+	CheckTopic(ctx context.Context, topic string) (int, error)
+}
+
+// KafkaTopicChecker checks Kafka topic metadata directly against configured brokers
+// without exposing broker addresses in returned errors.
+type KafkaTopicChecker struct {
+	Brokers []string
+}
+
+// CheckTopic queries Kafka brokers for the topic's partitions.
+func (k *KafkaTopicChecker) CheckTopic(ctx context.Context, topic string) (int, error) {
+	if len(k.Brokers) == 0 {
+		return 0, errors.New("no kafka brokers configured")
+	}
+	if topic == "" {
+		return 0, errors.New("kafka topic cannot be empty")
+	}
+
+	dialer := &kafka.Dialer{Timeout: 5 * time.Second}
+	for _, broker := range k.Brokers {
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		conn, err := dialer.DialContext(dialCtx, "tcp", broker)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			continue
+		}
+
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = conn.SetDeadline(deadline)
+		} else {
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		}
+		partitions, err := conn.ReadPartitions(topic)
+		_ = conn.Close()
+		if err != nil {
+			if isMissingTopicError(err) {
+				return 0, kafka.UnknownTopicOrPartition
+			}
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			continue
+		}
+		return len(partitions), nil
+	}
+
+	return 0, errors.New("cannot query kafka topic metadata")
+}
+
 type Consumer struct {
+	readerMu        sync.Mutex
 	reader          MessageReader
+	readerFactory   func() MessageReader
+	topic           string
+	topicChecker    TopicChecker
 	dedup           dedup.Deduplicator
 	sender          notify.Sender
 	metrics         *metrics.Metrics
@@ -34,20 +94,35 @@ type Consumer struct {
 	maxBackoff      time.Duration
 	maxPollInterval time.Duration
 
+	gateInitialBackoff time.Duration
+	gateMaxBackoff     time.Duration
+	nowFunc            func() time.Time
+	gateJitterFunc     func(time.Duration) time.Duration
+	gateWaitFunc       func(ctx context.Context, d time.Duration) bool
+
 	stopping      atomic.Bool
 	stopFetchChan chan struct{}
 
-	partitionsAssigned   atomic.Bool
-	warnMu               sync.Mutex
-	lastMissingTopicWarn time.Time
+	topicReady            atomic.Bool
+	warnMu                sync.Mutex
+	lastMissingTopicWarn  time.Time
+	lastTransientGateWarn time.Time
 }
 
 type Options struct {
-	MaxAttempts     int
-	InitialBackoff  time.Duration
-	MaxBackoff      time.Duration
-	MaxPollInterval time.Duration
-	Logger          *slog.Logger
+	MaxAttempts        int
+	InitialBackoff     time.Duration
+	MaxBackoff         time.Duration
+	MaxPollInterval    time.Duration
+	Logger             *slog.Logger
+	Topic              string
+	TopicChecker       TopicChecker
+	ReaderFactory      func() MessageReader
+	GateInitialBackoff time.Duration
+	GateMaxBackoff     time.Duration
+	Now                func() time.Time
+	GateJitter         func(time.Duration) time.Duration
+	GateWait           func(ctx context.Context, d time.Duration) bool
 }
 
 func NewConsumer(
@@ -73,22 +148,69 @@ func NewConsumer(
 	if maxPollInterval <= 0 {
 		maxPollInterval = 300 * time.Second
 	}
+	gateInitial := opts.GateInitialBackoff
+	if gateInitial <= 0 {
+		gateInitial = 1 * time.Second
+	}
+	gateMax := opts.GateMaxBackoff
+	if gateMax < gateInitial {
+		gateMax = 5 * time.Second
+	}
+	nowFunc := opts.Now
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
+	jitterFunc := opts.GateJitter
+	if jitterFunc == nil {
+		jitterFunc = defaultGateJitter(gateMax)
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	return &Consumer{
-		reader:          reader,
-		dedup:           d,
-		sender:          s,
-		metrics:         m,
-		logger:          logger,
-		maxAttempts:     maxAttempts,
-		initialBackoff:  initialBackoff,
-		maxBackoff:      maxBackoff,
-		maxPollInterval: maxPollInterval,
-		stopFetchChan:   make(chan struct{}),
+	c := &Consumer{
+		reader:             reader,
+		readerFactory:      opts.ReaderFactory,
+		topic:              opts.Topic,
+		topicChecker:       opts.TopicChecker,
+		dedup:              d,
+		sender:             s,
+		metrics:            m,
+		logger:             logger,
+		maxAttempts:        maxAttempts,
+		initialBackoff:     initialBackoff,
+		maxBackoff:         maxBackoff,
+		maxPollInterval:    maxPollInterval,
+		gateInitialBackoff: gateInitial,
+		gateMaxBackoff:     gateMax,
+		nowFunc:            nowFunc,
+		gateJitterFunc:     jitterFunc,
+		gateWaitFunc:       opts.GateWait,
+		stopFetchChan:      make(chan struct{}),
+	}
+	// If no topic gate is configured, readiness does not wait on the gate.
+	if opts.TopicChecker == nil {
+		c.topicReady.Store(true)
+	}
+	return c
+}
+
+func defaultGateJitter(maxBackoff time.Duration) func(time.Duration) time.Duration {
+	return func(d time.Duration) time.Duration {
+		if d <= 0 {
+			return 0
+		}
+		// Apply bounded jitter in [0.8*d, min(1.2*d, maxBackoff)] so waits never exceed the cap.
+		low := (d * 80) / 100
+		high := (d * 120) / 100
+		if high > maxBackoff {
+			high = maxBackoff
+		}
+		if high <= low {
+			return low
+		}
+		return low + time.Duration(rand.Int64N(int64(high-low)+1))
 	}
 }
 
@@ -98,15 +220,140 @@ func (c *Consumer) StopFetching() {
 	}
 }
 
-func (c *Consumer) HasAssignedPartitions() bool {
-	return c.partitionsAssigned.Load()
+// IsTopicReady reports whether the consumer's startup topic gate has passed.
+func (c *Consumer) IsTopicReady() bool {
+	return c.topicReady.Load()
 }
 
-func (c *Consumer) SetAssignedPartitions(assigned bool) {
-	c.partitionsAssigned.Store(assigned)
+// CloseReader closes the underlying reader if one was initialized.
+func (c *Consumer) CloseReader() error {
+	c.readerMu.Lock()
+	r := c.reader
+	c.reader = nil
+	c.readerMu.Unlock()
+	if r == nil {
+		return nil
+	}
+	return r.Close()
+}
+
+func (c *Consumer) getOrInitReader() (MessageReader, error) {
+	c.readerMu.Lock()
+	defer c.readerMu.Unlock()
+	if c.reader != nil {
+		return c.reader, nil
+	}
+	if c.readerFactory == nil {
+		return nil, errors.New("consumer reader is not configured")
+	}
+	r := c.readerFactory()
+	if r == nil {
+		return nil, errors.New("reader factory returned nil reader")
+	}
+	c.reader = r
+	return c.reader, nil
+}
+
+func (c *Consumer) waitInterruptibly(ctx context.Context, d time.Duration) bool {
+	if c.gateWaitFunc != nil {
+		return c.gateWaitFunc(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-c.stopFetchChan:
+		return false
+	}
+}
+
+func (c *Consumer) waitForTopicGate(ctx context.Context) bool {
+	if c.topicChecker == nil {
+		c.topicReady.Store(true)
+		return true
+	}
+
+	backoff := c.gateInitialBackoff
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.stopFetchChan:
+			return false
+		default:
+		}
+		if c.stopping.Load() {
+			return false
+		}
+
+		partitions, err := c.topicChecker.CheckTopic(ctx, c.topic)
+		if err == nil && partitions > 0 {
+			c.topicReady.Store(true)
+			c.logger.Info("Kafka topic exists, passing startup topic gate",
+				slog.String("topic", c.topic),
+				slog.Int("partitions", partitions),
+			)
+			return true
+		}
+
+		if ctx.Err() != nil || c.stopping.Load() {
+			return false
+		}
+
+		waitDur := c.gateJitterFunc(backoff)
+		now := c.nowFunc()
+		if err == nil || isMissingTopicError(err) {
+			c.warnMu.Lock()
+			shouldLog := c.lastMissingTopicWarn.IsZero() || now.Sub(c.lastMissingTopicWarn) >= 30*time.Second
+			if shouldLog {
+				c.lastMissingTopicWarn = now
+			}
+			c.warnMu.Unlock()
+			if shouldLog {
+				c.logger.Warn("Kafka topic does not exist yet, waiting before starting consumer group",
+					slog.String("topic", c.topic),
+					slog.Int("partitions", partitions),
+					slog.Duration("backoff", waitDur),
+				)
+			}
+		} else {
+			c.warnMu.Lock()
+			shouldLog := c.lastTransientGateWarn.IsZero() || now.Sub(c.lastTransientGateWarn) >= 30*time.Second
+			if shouldLog {
+				c.lastTransientGateWarn = now
+			}
+			c.warnMu.Unlock()
+			if shouldLog {
+				c.logger.Warn("Transient error checking Kafka topic metadata, retrying",
+					slog.String("topic", c.topic),
+					slog.Duration("backoff", waitDur),
+				)
+			}
+		}
+
+		if !c.waitInterruptibly(ctx, waitDur) {
+			return false
+		}
+		backoff = min(backoff*2, c.gateMaxBackoff)
+	}
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
+	if !c.waitForTopicGate(ctx) {
+		return nil
+	}
+	if ctx.Err() != nil || c.stopping.Load() {
+		return nil
+	}
+
+	reader, err := c.getOrInitReader()
+	if err != nil {
+		return err
+	}
+
 	fetchBackoff := 500 * time.Millisecond
 	maxFetchBackoff := 10 * time.Second
 
@@ -133,7 +380,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 		}()
 
-		msg, err := c.reader.FetchMessage(fetchCtx)
+		msg, err := reader.FetchMessage(fetchCtx)
 		fetchCancel()
 
 		if err != nil {
@@ -142,17 +389,17 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 
 			if isMissingTopicError(err) {
-				c.partitionsAssigned.Store(false)
 				c.warnMu.Lock()
-				shouldLog := c.lastMissingTopicWarn.IsZero() || time.Since(c.lastMissingTopicWarn) >= 30*time.Second
+				now := c.nowFunc()
+				shouldLog := c.lastMissingTopicWarn.IsZero() || now.Sub(c.lastMissingTopicWarn) >= 30*time.Second
 				if shouldLog {
-					c.lastMissingTopicWarn = time.Now()
+					c.lastMissingTopicWarn = now
 				}
 				c.warnMu.Unlock()
 
 				if shouldLog {
-					c.logger.Warn("Kafka topic does not exist yet, backing off",
-						slog.String("error", err.Error()),
+					c.logger.Warn("Kafka topic missing during fetch, backing off",
+						slog.String("topic", c.topic),
 						slog.Duration("backoff", fetchBackoff),
 					)
 				}
@@ -177,8 +424,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 		}
 
-		// Reset fetch backoff and mark partitions assigned on successful fetch
-		c.partitionsAssigned.Store(true)
+		// Reset fetch backoff on successful fetch
 		fetchBackoff = 500 * time.Millisecond
 
 		if err := c.ProcessMessage(ctx, msg); err != nil {
@@ -404,13 +650,23 @@ func (c *Consumer) claimWithInterrupt(ctx context.Context, eventID string) (bool
 	return c.dedup.Claim(claimCtx, eventID)
 }
 
+func (c *Consumer) getReader() MessageReader {
+	c.readerMu.Lock()
+	defer c.readerMu.Unlock()
+	return c.reader
+}
+
 func (c *Consumer) commitWithRetry(ctx context.Context, msg kafka.Message) error {
 	backoff := 500 * time.Millisecond
 	maxBackoff := 10 * time.Second
 	var lastErr error
 
 	for i := 1; i <= 5; i++ {
-		err := c.reader.CommitMessages(ctx, msg)
+		r := c.getReader()
+		if r == nil {
+			return errors.New("consumer reader is closed")
+		}
+		err := r.CommitMessages(ctx, msg)
 		if err == nil {
 			return nil
 		}
@@ -493,53 +749,4 @@ func isMissingTopicError(err error) bool {
 	return strings.Contains(s, "unknown topic or partition") ||
 		strings.Contains(s, "unknown topic") ||
 		strings.Contains(s, "does not exist")
-}
-
-// PartitionAssignmentListener is invoked when Kafka partition assignment changes.
-type PartitionAssignmentListener func(assigned bool)
-
-// PartitionTrackingLogger wraps kafka.Logger and detects partition assignment and discovery events.
-type PartitionTrackingLogger struct {
-	onAssignment PartitionAssignmentListener
-	logger       *slog.Logger
-	topic        string
-}
-
-func NewPartitionTrackingLogger(onAssignment PartitionAssignmentListener, logger *slog.Logger, topic string) *PartitionTrackingLogger {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	return &PartitionTrackingLogger{
-		onAssignment: onAssignment,
-		logger:       logger,
-		topic:        topic,
-	}
-}
-
-func (l *PartitionTrackingLogger) Printf(format string, args ...interface{}) {
-	msg := fmt.Sprintf(format, args...)
-	if strings.Contains(msg, "subscribed to topics and partitions:") {
-		if strings.Contains(msg, "map[]") {
-			if l.onAssignment != nil {
-				l.onAssignment(false)
-			}
-		} else {
-			if l.onAssignment != nil {
-				l.onAssignment(true)
-			}
-			l.logger.Info("Discovered and assigned partitions for Kafka topic",
-				slog.String("topic", l.topic),
-				slog.String("assignment", msg),
-			)
-		}
-	} else if strings.Contains(msg, "unsubscribed from topics and partitions") {
-		if l.onAssignment != nil {
-			l.onAssignment(false)
-		}
-	} else if strings.Contains(msg, "Partition changes found") {
-		l.logger.Info("Discovered Kafka partition changes, triggering rebalance",
-			slog.String("topic", l.topic),
-			slog.String("details", msg),
-		)
-	}
 }

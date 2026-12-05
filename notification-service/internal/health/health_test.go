@@ -147,3 +147,32 @@ func TestReadinessHandlerShuttingDown(t *testing.T) {
 		t.Fatalf("expected status DOWN when shutting down, got %s", resp.Status)
 	}
 }
+
+func TestKafkaReadinessCheck_TopicGateFalseGenericNoLeak(t *testing.T) {
+	checkKafka := NewKafkaReadinessCheck([]string{"kafka-secret-broker.internal:9092"}, func() bool {
+		return false
+	})
+
+	err := checkKafka(context.Background())
+	if err == nil {
+		t.Fatal("expected error when topic gate has not passed")
+	}
+	if strings.Contains(err.Error(), "kafka-secret-broker") || strings.Contains(err.Error(), "9092") {
+		t.Fatalf("readiness error leaked broker address: %v", err)
+	}
+
+	h := NewHealthHandler(checkKafka, func(ctx context.Context) error { return nil }, 1*time.Second)
+	for _, path := range []string{"/ready", "/health/readiness"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ReadinessHandler(rec, req)
+
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: expected 503 while topic gate waits, got %d", path, rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "kafka-secret-broker") || strings.Contains(body, "9092") {
+			t.Fatalf("%s: response leaked broker address: %s", path, body)
+		}
+	}
+}

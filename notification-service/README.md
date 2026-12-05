@@ -140,14 +140,18 @@ Exposed at `GET /metrics` in Prometheus exposition format:
 | `notification_claim_release_total` | Counter | `service`, `reason` (`failure`, `cancelled`, `panic`, `commit_error`) | Total deduplication claims released before promotion partitioned by reason. |
 | `ticketing_notifications_sent_total` | Counter | `service`, `event_type`, `status` (`SENT`, `DEDUPLICATED`, `FAILED`) | Cross-service notification count partitioned by event type and status. |
 
-### Health Endpoints
+### Health Endpoints & Startup Topic Gate
 
+- **Startup Topic Gate (`Consumer.Run`)**:
+  - Before calling `kafka.NewReader`, `Consumer.Run` queries broker metadata via `TopicChecker` (`KafkaTopicChecker` using `Conn.ReadPartitions`) until `KAFKA_TOPIC` exists with at least `1` partition.
+  - While waiting, no consumer group is joined (preventing the `segmentio/kafka-go` `Generation.partitionWatcher` tight rebalance loop when a topic is missing at startup).
+  - Unknown topic (`UnknownTopicOrPartition`) or `0` partitions are treated as not ready yet (not an error); transient check errors are retried with the same interruptible exponential backoff (`1s` to `5s` with bounded jitter). Missing-topic `WARN` logs are rate-limited to at most once every `30s` and never leak broker addresses. `StopFetching()` / context cancellation interrupts the wait within `< 500ms`.
+  - Once the topic exists with `>= 1` partition, an atomic `topicReady` flag is set and `ReaderFactory` creates `kafka.Reader` with `WatchPartitionChanges: true` and `PartitionWatchInterval: KAFKA_PARTITION_WATCH_INTERVAL_MS`.
 - **Liveness**: `GET /health` and `GET /health/liveness`
-  - Returns HTTP 200 `{"status":"UP"}`.
+  - Process-only check; returns HTTP 200 `{"status":"UP"}`.
 - **Readiness**: `GET /ready` and `GET /health/readiness`
-  - Probes live Kafka and Redis connectivity, topic existence, and partition assignment.
-  - Returns HTTP 503 `{"status":"DOWN"}` (without leaking internal broker addresses or hostnames) while the subscribed topic does not exist or partitions are not assigned, or when either dependency fails or during graceful shutdown.
-  - Returns HTTP 200 `{"status":"UP"}` as soon as partitions are assigned and Redis responds, provided the service is not shutting down.
+  - Ready iff all four conditions hold: (1) process is running and not shutting down, (2) the startup topic gate has passed (`topicReady` atomic flag — independent of `kafka-go` log output), (3) Kafka brokers are reachable via `NewKafkaReadinessCheck`, and (4) Redis responds to `PING`.
+  - Returns HTTP 503 `{"status":"DOWN","kafka":...,"redis":...}` (generic body, never leaking internal broker addresses or hostnames) while the topic gate waits, during dependency outages, or during graceful shutdown.
 
 ---
 
@@ -258,6 +262,15 @@ Controlled outage behavior measured via `make k8s-outage-probe` (scaling `statef
 ---
 
 ## 10. Known Issues
+
+- **Startup Topic Gate & `kafka-go` Partition Watcher**:
+  - **Library Limitation**: In `segmentio/kafka-go`, creating `kafka.NewReader` with `GroupID` and `WatchPartitionChanges: true` before the subscribed topic exists causes `Generation.partitionWatcher` to exit on `UnknownTopicOrPartition` before entering its watch ticker, driving `ConsumerGroup.run()` through unthrottled rebalance generations and intermittent stalls. Deferring `kafka.Reader` creation behind the startup topic gate avoids joining the consumer group while the topic is absent.
+  - **Known Limitation (Runtime Topic Deletion)**: Once the startup topic gate passes and `kafka.Reader` starts, deleting the topic while the service is running is not handled specially (fetch errors back off exponentially without resetting the startup gate or forcing a restart).
+  - **Assumptions**: Broker metadata for newly created or expanded topics converges across brokers within the retry/watch intervals; `notification-service` subscribes to a single topic (`KAFKA_TOPIC`); Compose scripts and the Kubernetes `wait-for-order-topic` `initContainer` remain active as infrastructure-level guards.
+  - **Stability Evidence (Measured with Real Kafka/Redis Testcontainers)**:
+    - Targeted gate/late-topic tests (`go test -count=1 -run 'LateTopicCreation|TopicGate' ./...`): `10/10` consecutive passes (`56.77s`–`63.76s` per run), confirming zero consumer group registration during a `20s` missing-topic wait and clean stop within `< 500ms`.
+    - Live partition expansion (`TestRealInfra_PartitionExpansion_ThreeToSixPartitions`, `3 -> 6` via Kafka `CreatePartitions` without restart): `PASS` (`27.30s`), consuming events from newly added partitions `3..5` with zero lag and exact-once delivery.
+    - Full package check + suite (`go vet ./... && go test -count=1 ./...`): `3/3` consecutive passes (`140.06s`, `153.92s`, `140.06s`).
 
 - **Historical `S8`/`S13` `I8` counter reset during an earlier `make e2e-k8s-chaos` run (`2026-11-26T10:33:45Z`)**:
   - **Symptom**: Scenarios `S8` (15s Kafka stop) and `S13` failed invariant `I8` because `notification-service` in-memory Prometheus counters reset (`order.confirmed` `sent`: before=41, after=30; `order.cancelled` `sent`: before=9, after=0) while Kafka was stopped for 15s, indicating the pod restarted during that outage run.

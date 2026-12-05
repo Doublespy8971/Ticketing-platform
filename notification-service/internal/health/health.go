@@ -10,13 +10,13 @@ import (
 	"time"
 )
 
-// NewKafkaReadinessCheck returns a Pinger that reports error if partitions are not assigned
-// or if connection to Kafka brokers cannot be established. It guarantees error messages do not
-// leak broker addresses or hostnames.
-func NewKafkaReadinessCheck(brokers []string, hasPartitions func() bool) Pinger {
+// NewKafkaReadinessCheck returns a Pinger that reports error if the startup topic gate has not
+// passed yet or if connection to Kafka brokers cannot be established. It guarantees error messages
+// do not leak broker addresses or hostnames.
+func NewKafkaReadinessCheck(brokers []string, topicReady func() bool) Pinger {
 	return func(ctx context.Context) error {
-		if hasPartitions != nil && !hasPartitions() {
-			return errors.New("kafka topic does not exist or partitions not assigned")
+		if topicReady != nil && !topicReady() {
+			return errors.New("kafka topic does not exist yet")
 		}
 		for _, broker := range brokers {
 			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", broker)

@@ -1,9 +1,13 @@
 package consumer
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -538,5 +542,314 @@ func TestRun_ClaimWaitInterruptibleByStopFetching(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatalf("timed out waiting for Run to return while waiting on claim")
+	}
+}
+
+type topicCheckStep struct {
+	partitions int
+	err        error
+}
+
+type fakeTopicChecker struct {
+	mu      sync.Mutex
+	steps   []topicCheckStep
+	calls   int
+	checked chan struct{}
+}
+
+func (f *fakeTopicChecker) CheckTopic(ctx context.Context, topic string) (int, error) {
+	f.mu.Lock()
+	idx := f.calls
+	f.calls++
+	var step topicCheckStep
+	if len(f.steps) > 0 {
+		if idx < len(f.steps) {
+			step = f.steps[idx]
+		} else {
+			step = f.steps[len(f.steps)-1]
+		}
+	}
+	f.mu.Unlock()
+
+	if f.checked != nil {
+		select {
+		case f.checked <- struct{}{}:
+		default:
+		}
+	}
+	return step.partitions, step.err
+}
+
+func TestTopicGate_BackoffGrowthAndCap(t *testing.T) {
+	checker := &fakeTopicChecker{
+		steps: []topicCheckStep{
+			{partitions: 0, err: kafka.UnknownTopicOrPartition},
+			{partitions: 0, err: kafka.UnknownTopicOrPartition},
+			{partitions: 0, err: kafka.UnknownTopicOrPartition},
+			{partitions: 0, err: kafka.UnknownTopicOrPartition},
+			{partitions: 0, err: nil}, // 0 partitions treated as not ready yet
+			{partitions: 0, err: nil},
+			{partitions: 3, err: nil},
+		},
+	}
+
+	var waits []time.Duration
+	var factoryCalled atomic.Bool
+	var readyWhenFactoryCalled atomic.Bool
+
+	d := dedup.NewMemoryDeduplicator(1 * time.Hour)
+	sender := notify.NewFailingSender(0, nil)
+	m := metrics.NewMetrics()
+
+	var c *Consumer
+	c = NewConsumer(nil, d, sender, m, Options{
+		Topic:        "order.events",
+		TopicChecker: checker,
+		ReaderFactory: func() MessageReader {
+			factoryCalled.Store(true)
+			readyWhenFactoryCalled.Store(c.IsTopicReady())
+			return NewMockMessageReader([]kafka.Message{{
+				Topic:     "order.events",
+				Partition: 0,
+				Offset:    1,
+				Value:     validConfirmedJSON,
+			}})
+		},
+		GateJitter: func(d time.Duration) time.Duration { return d },
+		GateWait: func(ctx context.Context, d time.Duration) bool {
+			waits = append(waits, d)
+			if factoryCalled.Load() {
+				t.Fatalf("reader factory called before topic gate passed")
+			}
+			return true
+		},
+	})
+
+	if c.IsTopicReady() {
+		t.Fatal("expected IsTopicReady to start false before gate passes")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.Run(ctx)
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for sender.TotalAttempts() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for message to be delivered after topic gate passed")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	c.StopFetching()
+	if err := <-runDone; err != nil {
+		t.Fatalf("expected nil Run error, got %v", err)
+	}
+
+	expectedWaits := []time.Duration{
+		1 * time.Second,
+		2 * time.Second,
+		4 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+	}
+	if len(waits) != len(expectedWaits) {
+		t.Fatalf("expected %d waits %v, got %d (%v)", len(expectedWaits), expectedWaits, len(waits), waits)
+	}
+	for i := range expectedWaits {
+		if waits[i] != expectedWaits[i] {
+			t.Fatalf("wait[%d]: expected %v, got %v (all=%v)", i, expectedWaits[i], waits[i], waits)
+		}
+	}
+	if !factoryCalled.Load() || !readyWhenFactoryCalled.Load() || !c.IsTopicReady() {
+		t.Fatalf("expected ReaderFactory and IsTopicReady true after gate, factoryCalled=%v ready=%v", factoryCalled.Load(), c.IsTopicReady())
+	}
+
+	// Verify default jitter stays within [0.8*d, min(1.2*d, maxBackoff)].
+	jitter := defaultGateJitter(5 * time.Second)
+	for i := 0; i < 100; i++ {
+		got := jitter(5 * time.Second)
+		if got < 4*time.Second || got > 5*time.Second {
+			t.Fatalf("defaultGateJitter(5s) out of bounds [4s, 5s]: %v", got)
+		}
+	}
+}
+
+func TestTopicGate_StopFetchingInterruptsWithin500ms(t *testing.T) {
+	checked := make(chan struct{}, 4)
+	checker := &fakeTopicChecker{
+		steps:   []topicCheckStep{{partitions: 0, err: kafka.UnknownTopicOrPartition}},
+		checked: checked,
+	}
+	var factoryCalled atomic.Bool
+
+	c := NewConsumer(nil, dedup.NewMemoryDeduplicator(time.Hour), notify.NewFailingSender(0, nil), metrics.NewMetrics(), Options{
+		Topic:        "order.events",
+		TopicChecker: checker,
+		ReaderFactory: func() MessageReader {
+			factoryCalled.Store(true)
+			return NewMockMessageReader(nil)
+		},
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.Run(context.Background())
+	}()
+
+	select {
+	case <-checked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial topic check")
+	}
+
+	start := time.Now()
+	c.StopFetching()
+
+	select {
+	case err := <-runDone:
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("expected nil error on StopFetching during gate wait, got %v", err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("expected Run to return within 500ms on StopFetching, took %v", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for Run to return on StopFetching")
+	}
+
+	if factoryCalled.Load() {
+		t.Fatal("expected ReaderFactory never to be called while topic missing")
+	}
+	if c.IsTopicReady() {
+		t.Fatal("expected IsTopicReady to remain false")
+	}
+}
+
+func TestTopicGate_MissingTopicWarnRateLimitedTo30s(t *testing.T) {
+	// 10 missing-topic checks totaling 1+2+4+5*7 = 42s -> expects 2 WARN logs (at t=0s and t>=30s).
+	steps := make([]topicCheckStep, 11)
+	for i := 0; i < 10; i++ {
+		steps[i] = topicCheckStep{partitions: 0, err: kafka.UnknownTopicOrPartition}
+	}
+	steps[10] = topicCheckStep{partitions: 3, err: nil}
+
+	checker := &fakeTopicChecker{steps: steps}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	var mu sync.Mutex
+	fakeNow := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	c := NewConsumer(nil, dedup.NewMemoryDeduplicator(time.Hour), notify.NewFailingSender(0, nil), metrics.NewMetrics(), Options{
+		Logger:       logger,
+		Topic:        "order.events",
+		TopicChecker: checker,
+		ReaderFactory: func() MessageReader {
+			return NewMockMessageReader(nil)
+		},
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return fakeNow
+		},
+		GateJitter: func(d time.Duration) time.Duration { return d },
+		GateWait: func(ctx context.Context, d time.Duration) bool {
+			mu.Lock()
+			fakeNow = fakeNow.Add(d)
+			mu.Unlock()
+			return true
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.Run(ctx)
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for !c.IsTopicReady() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for topic gate to pass")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	c.StopFetching()
+	if err := <-runDone; err != nil {
+		t.Fatalf("unexpected Run error: %v", err)
+	}
+
+	warnCount := strings.Count(logBuf.String(), "Kafka topic does not exist yet")
+	if warnCount != 2 {
+		t.Fatalf("expected exactly 2 rate-limited WARN logs over 42s (at 0s and >=30s), got %d:\n%s", warnCount, logBuf.String())
+	}
+}
+
+func TestTopicGate_TransientCheckerErrorRetried(t *testing.T) {
+	checker := &fakeTopicChecker{
+		steps: []topicCheckStep{
+			{partitions: 0, err: errors.New("dial tcp 10.99.88.77:9092: connection refused")},
+			{partitions: 0, err: kafka.UnknownTopicOrPartition},
+			{partitions: 0, err: nil},
+			{partitions: 3, err: nil},
+		},
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	var waits []time.Duration
+	c := NewConsumer(nil, dedup.NewMemoryDeduplicator(time.Hour), notify.NewFailingSender(0, nil), metrics.NewMetrics(), Options{
+		Logger:       logger,
+		Topic:        "order.events",
+		TopicChecker: checker,
+		ReaderFactory: func() MessageReader {
+			return NewMockMessageReader(nil)
+		},
+		GateJitter: func(d time.Duration) time.Duration { return d },
+		GateWait: func(ctx context.Context, d time.Duration) bool {
+			waits = append(waits, d)
+			return true
+		},
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.Run(context.Background())
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for !c.IsTopicReady() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for topic gate to pass after transient error")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	c.StopFetching()
+	if err := <-runDone; err != nil {
+		t.Fatalf("expected nil Run error after transient check recovery, got %v", err)
+	}
+
+	if len(waits) != 3 {
+		t.Fatalf("expected 3 backoff waits (transient + unknown + 0 partitions), got %d (%v)", len(waits), waits)
+	}
+	if strings.Contains(logBuf.String(), "10.99.88.77") || strings.Contains(logBuf.String(), "9092") {
+		t.Fatalf("gate logs leaked broker address: %s", logBuf.String())
 	}
 }

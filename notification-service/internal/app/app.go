@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -196,55 +195,42 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 		sender = notify.NewLogSender(stdout)
 	}
 
-	// Kafka Reader
-	reader := opts.Reader
-	var partitionsAssigned atomic.Bool
-	var c *consumer.Consumer
-
-	if reader == nil {
-		trackingLogger := consumer.NewPartitionTrackingLogger(func(assigned bool) {
-			partitionsAssigned.Store(assigned)
-			if c != nil {
-				c.SetAssignedPartitions(assigned)
-			}
-		}, logger, cfg.KafkaTopic)
-
-		reader = kafka.NewReader(kafka.ReaderConfig{
-			Brokers:                cfg.KafkaBootstrapServers,
-			GroupID:                cfg.KafkaGroupID,
-			Topic:                  cfg.KafkaTopic,
-			MinBytes:               10e3,
-			MaxBytes:               10e6,
-			MaxWait:                500 * time.Millisecond,
-			StartOffset:            kafka.FirstOffset,
-			IsolationLevel:         kafka.ReadCommitted,
-			SessionTimeout:         cfg.KafkaSessionTimeout,
-			HeartbeatInterval:      cfg.KafkaHeartbeatInterval,
-			WatchPartitionChanges:  true,
-			PartitionWatchInterval: cfg.KafkaPartitionWatchInterval,
-			Logger:                 trackingLogger,
-		})
-	}
-
-	// Consumer
-	c = consumer.NewConsumer(reader, deduplicator, sender, m, consumer.Options{
+	// Consumer & lazy Kafka Reader setup: wait for topic gate before creating kafka.Reader
+	// so segmentio/kafka-go does not enter a tight rebalance loop while the topic is missing.
+	consumerOpts := consumer.Options{
 		MaxAttempts:     cfg.SenderMaxAttempts,
 		InitialBackoff:  cfg.SenderInitialBackoff,
 		MaxBackoff:      cfg.SenderMaxBackoff,
 		MaxPollInterval: cfg.RedisMaxPollInterval,
 		Logger:          logger,
-	})
-	if partitionsAssigned.Load() {
-		c.SetAssignedPartitions(true)
+		Topic:           cfg.KafkaTopic,
+	}
+	if opts.Reader == nil {
+		consumerOpts.TopicChecker = &consumer.KafkaTopicChecker{
+			Brokers: cfg.KafkaBootstrapServers,
+		}
+		consumerOpts.ReaderFactory = func() consumer.MessageReader {
+			return kafka.NewReader(kafka.ReaderConfig{
+				Brokers:                cfg.KafkaBootstrapServers,
+				GroupID:                cfg.KafkaGroupID,
+				Topic:                  cfg.KafkaTopic,
+				MinBytes:               10e3,
+				MaxBytes:               10e6,
+				MaxWait:                500 * time.Millisecond,
+				StartOffset:            kafka.FirstOffset,
+				IsolationLevel:         kafka.ReadCommitted,
+				SessionTimeout:         cfg.KafkaSessionTimeout,
+				HeartbeatInterval:      cfg.KafkaHeartbeatInterval,
+				WatchPartitionChanges:  true,
+				PartitionWatchInterval: cfg.KafkaPartitionWatchInterval,
+			})
+		}
 	}
 
+	c := consumer.NewConsumer(opts.Reader, deduplicator, sender, m, consumerOpts)
+
 	// Health handler
-	checkKafka := health.NewKafkaReadinessCheck(cfg.KafkaBootstrapServers, func() bool {
-		if c != nil && c.HasAssignedPartitions() {
-			return true
-		}
-		return partitionsAssigned.Load()
-	})
+	checkKafka := health.NewKafkaReadinessCheck(cfg.KafkaBootstrapServers, c.IsTopicReady)
 
 	checkRedis := func(ctx context.Context) error {
 		return rdb.Ping(ctx).Err()
@@ -331,7 +317,7 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 		healthHandler,
 		drainPeriod,
 		logger,
-		reader,
+		closerFunc(c.CloseReader),
 		rdb,
 		server,
 	)
@@ -341,6 +327,12 @@ func RunWithOptions(args []string, stdout, stderr io.Writer, opts Options) int {
 	}
 
 	return exitCode
+}
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error {
+	return f()
 }
 
 // RunHealthCheck runs HTTP health check against /health and returns 0 if UP, 1 otherwise.
