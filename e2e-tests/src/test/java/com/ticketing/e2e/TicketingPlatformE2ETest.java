@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.ticketing.e2e.support.Api;
+import com.ticketing.e2e.support.CleanBaselineVerifier;
 import com.ticketing.e2e.support.Db;
 import com.ticketing.e2e.support.E2EConfig;
 import com.ticketing.e2e.support.Fixtures;
@@ -189,27 +190,7 @@ class TicketingPlatformE2ETest {
     }
 
     private static void verifyCleanStackBeforeSuite() {
-        List<Db.ReservationRow> activeHeldReservations = db.findReservations(null).stream()
-                .filter(r -> "HELD".equals(r.status()))
-                .toList();
-
-        List<Db.OrderRow> nonTerminalOrders = db.findOrders(null).stream()
-                .filter(o -> !TERMINAL_ORDER_STATUSES.contains(o.status()))
-                .filter(o -> !("REFUND_PENDING".equals(o.status())
-                        && declaredRefundPendingOrders.containsKey(o.orderId())))
-                .toList();
-
-        if (!activeHeldReservations.isEmpty() || !nonTerminalOrders.isEmpty()) {
-            throw new AssertionError(String.format(
-                    "Dirty stack detected before E2E suite start! Found %d active HELD reservation(s) and %d non-terminal order(s) from earlier runs.%n"
-                            + "  Active HELD reservations: %s%n"
-                            + "  Non-terminal orders: %s%n"
-                            + "Please run 'make stack-reset' to reset the stack before running the E2E suite.",
-                    activeHeldReservations.size(),
-                    nonTerminalOrders.size(),
-                    activeHeldReservations,
-                    nonTerminalOrders));
-        }
+        CleanBaselineVerifier.verifyCleanBaseline(db, config.backend());
     }
 
     private static Path refundPendingRegistryFile() {

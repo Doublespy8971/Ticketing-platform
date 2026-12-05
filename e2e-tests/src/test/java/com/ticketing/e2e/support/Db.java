@@ -785,6 +785,46 @@ public final class Db {
         );
     }
 
+    /**
+     * Returns row counts for every transactional and outbox table checked by the
+     * clean-baseline gate across {@code inventory_db}, {@code order_db}, and {@code payment_db}.
+     * Events and seats in {@code inventory_db} are intentionally excluded.
+     */
+    public Map<String, Long> countBaselineTableRows() {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        if (memoryStore != null) {
+            counts.put("inventory_db.reservations", (long) memoryStore.reservations.size());
+            counts.put("inventory_db.reservation_items", (long) memoryStore.reservationItems.size());
+            counts.put("inventory_db.outbox_events", (long) memoryStore.inventoryOutbox.size());
+            counts.put("order_db.orders", (long) memoryStore.orders.size());
+            counts.put("order_db.order_items", (long) memoryStore.orderItems.size());
+            counts.put("order_db.outbox_events", (long) memoryStore.orderOutbox.size());
+            counts.put("payment_db.payments", (long) memoryStore.payments.size());
+            counts.put("payment_db.outbox_events", (long) memoryStore.paymentOutbox.size());
+            return counts;
+        }
+        counts.put("inventory_db.reservations", countRows(inventoryJdbcUrl, "inventory_db", "reservations"));
+        counts.put("inventory_db.reservation_items", countRows(inventoryJdbcUrl, "inventory_db", "reservation_items"));
+        counts.put("inventory_db.outbox_events", countRows(inventoryJdbcUrl, "inventory_db", "outbox_events"));
+        counts.put("order_db.orders", countRows(orderJdbcUrl, "order_db", "orders"));
+        counts.put("order_db.order_items", countRows(orderJdbcUrl, "order_db", "order_items"));
+        counts.put("order_db.outbox_events", countRows(orderJdbcUrl, "order_db", "outbox_events"));
+        counts.put("payment_db.payments", countRows(paymentJdbcUrl, "payment_db", "payments"));
+        counts.put("payment_db.outbox_events", countRows(paymentJdbcUrl, "payment_db", "outbox_events"));
+        return counts;
+    }
+
+    private long countRows(String jdbcUrl, String dbName, String tableName) {
+        String sql = "SELECT COUNT(*) FROM " + tableName;
+        try (Connection conn = openReadOnly(jdbcUrl);
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            return rs.next() ? rs.getLong(1) : 0L;
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to count rows in " + dbName + "." + tableName, e);
+        }
+    }
+
     private Connection openReadOnly(String url) throws SQLException {
         Connection conn = DriverManager.getConnection(url, username, password);
         conn.setReadOnly(true);
