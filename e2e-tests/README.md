@@ -1,6 +1,7 @@
 # Cross-Service End-to-End Verification Suite (`e2e-tests`)
 
 This module exercises the real, containerized 10-container Ticketing Platform topology through `gateway-service` (`http://localhost:8080`) and proves the platform's global distributed systems guarantees (`I1`–`I8`):
+
 - **`I1` — Oversell**: Every `(event, seat)` has at most 1 active (`HELD` or `CONFIRMED`) `reservation_item` in `inventory_db` and at most 1 `CONFIRMED` `order_item` in `order_db`; `SOLD` seats equal `CONFIRMED` reservation seats and `CONFIRMED` order seats, and never exceed the event's total seats.
 - **`I2` — Seat Consistency**: Every `HELD`, `SOLD`, and `AVAILABLE` seat matches its exact active `reservation_item` and parent `reservation` state, and no `HELD` reservation is older than `expires_at + 90s` at quiescence.
 - **`I3` — Order and Payment Consistency**: Bijective alignment across `reservations`, `orders`, and `payments` in both directions (every `CONFIRMED` order has a `CONFIRMED` reservation and `SUCCEEDED` payment; every `CONFIRMED` reservation has a `CONFIRMED` order; `REFUNDED` payment iff `CANCELLED_REFUNDED` order; matching `order_items` and `reservation_items` seat sets; no order left in `PAYMENT_PENDING` or undeclared `REFUND_PENDING` at quiescence).
@@ -17,6 +18,7 @@ This module exercises the real, containerized 10-container Ticketing Platform to
 `e2e-tests` is declared inside the opt-in Maven profile `e2e` (`-Pe2e`) so that standard unit/integration builds (`mvn verify`) never require a running Docker Compose stack.
 
 ### Make Targets
+
 ```bash
 # Run all scenarios (S1–S13 + InvariantAuditor unit tests) against the running stack
 make e2e
@@ -37,6 +39,7 @@ make e2e-k8s         # Run fast suite -> reset k8s -> chaos suite
 ```
 
 ### Direct Maven Commands
+
 ```bash
 # Run the full E2E suite and write e2e-tests/target/e2e-report.md
 mvn -pl e2e-tests -Pe2e verify
