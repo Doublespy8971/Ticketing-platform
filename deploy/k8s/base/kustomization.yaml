@@ -18,6 +18,11 @@ resources:
   - apps/order-service.yaml
   - apps/payment-service.yaml
   - apps/notification-service.yaml
+  - apps/pdb.yaml
+  - apps/hpa.yaml
+  - network/default-policies.yaml
+  - network/app-policies.yaml
+  - network/infra-policies.yaml
   - ingress.yaml
 
 configMapGenerator:
