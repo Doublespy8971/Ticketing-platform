@@ -22,15 +22,14 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import com.ticketing.inventory.InventoryTestContainers;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
 import java.time.Instant;
@@ -51,26 +50,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PublicSeatAvailabilityIntegrationTest {
 
-    static {
-        if (System.getProperty("api.version") == null) {
-            System.setProperty("api.version", "1.44");
-        }
-    }
+    static final PostgreSQLContainer<?> POSTGRES = InventoryTestContainers.postgres();
 
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
-            DockerImageName.parse("postgres:16.4-alpine"))
-            .withDatabaseName("inventory_test_db")
-            .withUsername("ticketing")
-            .withPassword("ticketing_secret");
-
-    @Container
-    @SuppressWarnings("resource")
-    static final GenericContainer<?> REDIS = new GenericContainer<>(DockerImageName.parse("redis:7.4.1-alpine"))
-            .withExposedPorts(6379);
+    static final GenericContainer<?> REDIS = InventoryTestContainers.redis();
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {

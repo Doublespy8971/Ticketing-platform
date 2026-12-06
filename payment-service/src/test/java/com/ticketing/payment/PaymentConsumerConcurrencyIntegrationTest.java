@@ -28,12 +28,11 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import java.nio.charset.StandardCharsets;
@@ -59,7 +58,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * sharing one order key remain strictly ordered on the same partition/thread.
  */
 @SpringBootTest
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PaymentConsumerConcurrencyIntegrationTest {
 
     static {
@@ -74,17 +73,20 @@ class PaymentConsumerConcurrencyIntegrationTest {
     private static final String ORDER_DLT = Topics.ORDER_EVENTS + "-" + CONSUMER_GROUP + "-dlt";
     private static final AtomicBoolean TOPICS_CREATED = new AtomicBoolean(false);
 
-    @Container
     static final PostgreSQLContainer<?> POSTGRES =
             new PostgreSQLContainer<>(DockerImageName.parse("postgres:16.4-alpine"))
                     .withDatabaseName("payment_concurrency_test_db")
                     .withUsername("ticketing")
                     .withPassword("ticketing_secret");
 
-    @Container
     static final KafkaContainer KAFKA =
             new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
                     .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+
+    static {
+        POSTGRES.start();
+        KAFKA.start();
+    }
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {

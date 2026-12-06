@@ -41,13 +41,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -69,14 +67,8 @@ import java.util.function.BooleanSupplier;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PaymentIntegrationTest {
-
-    static {
-        if (System.getProperty("api.version") == null) {
-            System.setProperty("api.version", "1.44");
-        }
-    }
 
     private static final String CONSUMER_GROUP = TicketingRetryTopicNamesProviderFactory.PAYMENT_SERVICE_ORDER_CG;
 
@@ -84,23 +76,13 @@ class PaymentIntegrationTest {
     private static final String ORDER_RETRY_1 = Topics.ORDER_EVENTS + "-" + CONSUMER_GROUP + "-retry-1";
     private static final String ORDER_DLT = Topics.ORDER_EVENTS + "-" + CONSUMER_GROUP + "-dlt";
 
-    private static final AtomicBoolean TOPICS_CREATED = new AtomicBoolean(false);
+    static final PostgreSQLContainer<?> POSTGRES = PaymentTestContainers.postgres();
 
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES =
-            new PostgreSQLContainer<>(DockerImageName.parse("postgres:16.4-alpine"))
-                    .withDatabaseName("payment_test_db")
-                    .withUsername("ticketing")
-                    .withPassword("ticketing_secret");
-
-    @Container
-    static final KafkaContainer KAFKA =
-            new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
-                    .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+    static final KafkaContainer KAFKA = PaymentTestContainers.kafka();
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
-        ensureTopicsCreated();
+        PaymentTestContainers.ensureTopicsProvisioned();
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
@@ -114,26 +96,6 @@ class PaymentIntegrationTest {
         registry.add("ticketing.consumer.retry.multiplier", () -> "2.0");
         registry.add("ticketing.consumer.retry.max-interval-ms", () -> "1500");
         registry.add("spring.kafka.listener.auto-startup", () -> "true");
-    }
-
-    private static void ensureTopicsCreated() {
-        if (!TOPICS_CREATED.compareAndSet(false, true)) {
-            return;
-        }
-        Properties adminProps = new Properties();
-        adminProps.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
-        try (AdminClient admin = AdminClient.create(adminProps)) {
-            List<NewTopic> topics = List.of(
-                    new NewTopic(Topics.ORDER_EVENTS, 6, (short) 1),
-                    new NewTopic(ORDER_RETRY_0, 6, (short) 1),
-                    new NewTopic(ORDER_RETRY_1, 6, (short) 1),
-                    new NewTopic(ORDER_DLT, 3, (short) 1),
-                    new NewTopic(Topics.PAYMENT_EVENTS, 6, (short) 1)
-            );
-            admin.createTopics(topics).all().get(30, TimeUnit.SECONDS);
-        } catch (Exception ex) {
-            throw new IllegalStateException("Failed to create Kafka topics for test", ex);
-        }
     }
 
     @Autowired

@@ -1,0 +1,11 @@
+# Documented test-fixture allowlist for gitleaks.
+# Only intentional synthetic test values verified in git history are listed here;
+# never add real credentials or production secrets to this file.
+#
+# 1. gateway-service StartupFailureTest.java: synthetic >=32-byte HS256 test value
+#    used to assert that gateway startup accepts a minimum-length JWT_SECRET.
+159a07f6c7d5ca58077e6c22332f245cadc3566d:gateway-service/src/test/java/com/ticketing/gateway/config/StartupFailureTest.java:generic-api-key:68
+#
+# 2. order-service CheckoutControllerIntegrationTest.java: synthetic mock token
+#    ("pm_secret_sensitive_tok_xyz123") used strictly to assert payment tokens are never logged.
+c881783404713ee380bd9c75340fdb0351bfb3fe:order-service/src/test/java/com/ticketing/order/api/CheckoutControllerIntegrationTest.java:generic-api-key:600
