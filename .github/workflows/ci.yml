@@ -149,17 +149,36 @@ jobs:
         with:
           scan-type: image
           image-ref: ticketing/${{ matrix.service }}:ci
+          trivyignores: .trivyignore.yaml
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '1'
 
+  trivy-fs-scan:
+    name: Trivy Repository Filesystem Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up JDK 21 (Temurin) and Maven cache
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Populate local Maven cache for multi-module POM resolution
+        run: mvn -B -DskipTests install
+
       - name: Trivy repository filesystem vulnerability scan
-        if: matrix.service == 'gateway-service'
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
           scan-type: fs
           scan-ref: .
+          trivyignores: .trivyignore.yaml
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
