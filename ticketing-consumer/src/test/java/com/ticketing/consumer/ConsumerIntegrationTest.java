@@ -39,6 +39,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
@@ -48,9 +49,6 @@ import org.springframework.transaction.UnexpectedRollbackException;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
 import java.nio.ByteBuffer;
@@ -83,30 +81,15 @@ import java.util.regex.Pattern;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-@Testcontainers
 @SpringJUnitConfig(classes = ConsumerIntegrationTest.TestConfig.class)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class ConsumerIntegrationTest {
 
-    static {
-        if (System.getProperty("api.version") == null) {
-            System.setProperty("api.version", "1.44");
-        }
-    }
+    static final PostgreSQLContainer<?> POSTGRES = ConsumerTestContainers.POSTGRES;
 
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES =
-            new PostgreSQLContainer<>(DockerImageName.parse("postgres:16.4-alpine"))
-                    .withDatabaseName("consumer_test_db")
-                    .withUsername("ticketing")
-                    .withPassword("ticketing_secret");
-
-    @Container
-    static final KafkaContainer KAFKA =
-            new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
-                    .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+    static final KafkaContainer KAFKA = ConsumerTestContainers.KAFKA;
 
     private static final ObjectMapper MAPPER = ObjectMapperFactory.create();
-    private static HikariDataSource sharedDataSource;
 
     @DynamicPropertySource
     static void registerProperties(DynamicPropertyRegistry registry) {
@@ -145,14 +128,13 @@ class ConsumerIntegrationTest {
 
         try (AdminClient admin = AdminClient.create(
                 Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()))) {
-            admin.createTopics(topicsToCreate).all().get(15, TimeUnit.SECONDS);
-        }
-    }
-
-    @AfterAll
-    static void closeSharedDataSource() {
-        if (sharedDataSource != null) {
-            sharedDataSource.close();
+            Set<String> existing = admin.listTopics().names().get(15, TimeUnit.SECONDS);
+            List<NewTopic> missing = topicsToCreate.stream()
+                    .filter(t -> !existing.contains(t.name()))
+                    .toList();
+            if (!missing.isEmpty()) {
+                admin.createTopics(missing).all().get(15, TimeUnit.SECONDS);
+            }
         }
     }
 
@@ -781,26 +763,26 @@ class ConsumerIntegrationTest {
     @Import({ConsumerAutoConfiguration.class, KafkaAutoConfiguration.class})
     static class TestConfig {
 
-        @Bean
-        public DataSource dataSource() {
+        @Bean(destroyMethod = "close")
+        public HikariDataSource dataSource() {
             HikariConfig config = new HikariConfig();
             config.setJdbcUrl(POSTGRES.getJdbcUrl());
             config.setUsername(POSTGRES.getUsername());
             config.setPassword(POSTGRES.getPassword());
             config.setMaximumPoolSize(6);
-            sharedDataSource = new HikariDataSource(config);
+            HikariDataSource ds = new HikariDataSource(config);
 
             ResourceDatabasePopulator populator = new ResourceDatabasePopulator(
                     new ClassPathResource("db/consumer/processed_events.sql"));
-            populator.execute(sharedDataSource);
+            populator.execute(ds);
 
-            new JdbcTemplate(sharedDataSource).execute("""
+            new JdbcTemplate(ds).execute("""
                     CREATE TABLE IF NOT EXISTS test_domain_events (
                         event_id UUID PRIMARY KEY,
                         note VARCHAR(128) NOT NULL
                     )
                     """);
-            return sharedDataSource;
+            return ds;
         }
 
         @Bean

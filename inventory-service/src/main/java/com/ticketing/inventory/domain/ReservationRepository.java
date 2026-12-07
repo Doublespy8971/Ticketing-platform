@@ -2,6 +2,8 @@ package com.ticketing.inventory.domain;
 
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.PreparedStatementCreator;
+import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -15,7 +17,11 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -325,6 +331,41 @@ public class ReservationRepository {
         return jdbcTemplate.query(sql, (rs, rowNum) -> rs.getString("status"), reservationId)
                 .stream()
                 .findFirst();
+    }
+
+    /**
+     * Queries reservation statuses for a collection of {@code reservationIds} in a single SQL query.
+     *
+     * @return map of {@code reservationId -> status}, or an empty map if {@code reservationIds} is empty
+     */
+    public Map<UUID, String> findStatusesByIds(Collection<UUID> reservationIds) {
+        if (reservationIds == null || reservationIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        UUID[] idArray = reservationIds.stream()
+                .filter(Objects::nonNull)
+                .distinct()
+                .toArray(UUID[]::new);
+        if (idArray.length == 0) {
+            return Collections.emptyMap();
+        }
+        String sql = "SELECT reservation_id, status FROM reservations WHERE reservation_id = ANY(?)";
+        Map<UUID, String> statuses = jdbcTemplate.query(
+                (PreparedStatementCreator) con -> {
+                    PreparedStatement ps = con.prepareStatement(sql);
+                    Array sqlArray = con.createArrayOf("uuid", idArray);
+                    ps.setArray(1, sqlArray);
+                    return ps;
+                },
+                (ResultSetExtractor<Map<UUID, String>>) rs -> {
+                    Map<UUID, String> result = new HashMap<>(idArray.length);
+                    while (rs.next()) {
+                        result.put(rs.getObject("reservation_id", UUID.class), rs.getString("status"));
+                    }
+                    return result;
+                }
+        );
+        return statuses != null ? statuses : Collections.emptyMap();
     }
 
     public List<ReservationItemRecord> findItemsByReservationId(UUID reservationId) {

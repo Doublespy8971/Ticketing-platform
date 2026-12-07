@@ -24,7 +24,8 @@ RUN --mount=type=cache,target=/root/.m2 mvn -pl order-service -am clean package 
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 
-RUN addgroup -S -g 10001 app && \
+RUN apk upgrade --no-cache && \
+    addgroup -S -g 10001 app && \
     adduser -S -u 10001 -G app -s /sbin/nologin app
 
 COPY --from=build --chown=app:app /app.jar app.jar

@@ -25,8 +25,8 @@ echo "=== Services & Ingress ==="
 kubectl -n "$NAMESPACE" get svc,ingress
 
 echo ""
-echo "=== HorizontalPodAutoscalers ==="
-echo "(None configured: HPA is intentionally omitted in this local/base manifest set; scaling is fixed via Kustomize replicas.)"
+echo "=== HorizontalPodAutoscalers, PodDisruptionBudgets & NetworkPolicies ==="
+kubectl -n "$NAMESPACE" get hpa,pdb,networkpolicy || true
 
 echo ""
 echo "=== Resource Usage (kubectl top) ==="

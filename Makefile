@@ -15,7 +15,8 @@ CAFFEINATE := $(shell command -v caffeinate >/dev/null 2>&1 && echo "caffeinate 
         load-flash load-journey load-all load-fresh load-report load-audit jvm-check \
         load-preflight load-breakpoint-hold load-breakpoint-journey load-breakpoint \
         load-steady load-sustained load-sustained-x3 load-soak \
-        k8s-lint k8s-images k8s-secrets k8s-up k8s-status k8s-forward k8s-forward-stop k8s-logs k8s-down k8s-destroy k8s-redeploy k8s-outage-probe k8s-outage-guard
+        k8s-lint k8s-images k8s-secrets k8s-up k8s-status k8s-forward k8s-forward-stop k8s-logs k8s-down k8s-destroy k8s-redeploy k8s-outage-probe k8s-outage-guard \
+        k8s-netpol-test k8s-pdb-test k8s-hpa-demo k8s-rollout-test k8s-audit-test k8s-audit
 
 infra-up:
 	@test -f infra/.env || cp infra/.env.example infra/.env
@@ -324,6 +325,24 @@ k8s-outage-probe:
 
 k8s-outage-guard:
 	OUTAGE_DURATIONS=60 FAIL_ON_RESTART=1 bash scripts/k8s-outage-probe.sh
+
+k8s-netpol-test:
+	bash scripts/k8s-netpol-test.sh
+
+k8s-pdb-test:
+	bash scripts/k8s-pdb-test.sh
+
+k8s-hpa-demo:
+	bash scripts/k8s-hpa-demo.sh
+
+k8s-rollout-test:
+	bash scripts/k8s-rollout-test.sh
+
+k8s-audit-test:
+	bash scripts/test-k8s-audit.sh
+
+k8s-audit:
+	bash scripts/k8s-audit.sh
 
 
 

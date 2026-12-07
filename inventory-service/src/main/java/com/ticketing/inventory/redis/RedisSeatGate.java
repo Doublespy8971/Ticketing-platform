@@ -18,7 +18,9 @@ import org.springframework.stereotype.Component;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -200,6 +202,53 @@ public class RedisSeatGate {
             throw rue;
         } finally {
             recordLuaDuration("confirm_inventory", resultStr, startNanos);
+        }
+    }
+
+    /**
+     * Reads the current Redis holder values for {@code seatIds} using a single {@code MGET}
+     * ({@code multiGet}), failing closed with {@link RedisUnavailableException} on Redis errors
+     * or null/incomplete replies.
+     */
+    public Map<UUID, String> getSeatHolders(UUID eventId, List<UUID> seatIds) {
+        Objects.requireNonNull(eventId, "eventId must not be null");
+        Objects.requireNonNull(seatIds, "seatIds must not be null");
+        if (seatIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        List<UUID> distinctSeatIds = seatIds.stream()
+                .map(id -> Objects.requireNonNull(id, "seatId must not be null"))
+                .distinct()
+                .toList();
+        List<String> keys = distinctSeatIds.stream()
+                .map(seatId -> RedisKeys.seatKey(eventId, seatId))
+                .toList();
+
+        try {
+            List<String> values = stringRedisTemplate.opsForValue().multiGet(keys);
+            if (values == null || values.size() != distinctSeatIds.size()) {
+                recordUnavailable("get_holders", "other");
+                RedisUnavailableException rue = new RedisUnavailableException(
+                        "multiGet returned null or incomplete reply while reading seat holders");
+                rue.setMetricRecorded(true);
+                throw rue;
+            }
+            Map<UUID, String> holders = new LinkedHashMap<>(distinctSeatIds.size());
+            for (int i = 0; i < distinctSeatIds.size(); i++) {
+                String value = values.get(i);
+                if (value != null) {
+                    holders.put(distinctSeatIds.get(i), value);
+                }
+            }
+            return holders;
+        } catch (DataAccessException | RedisException ex) {
+            String cause = resolveCause(ex);
+            recordUnavailable("get_holders", cause);
+            RedisUnavailableException rue = new RedisUnavailableException(
+                    "Failed to read seat holders from Redis", ex);
+            rue.setMetricRecorded(true);
+            throw rue;
         }
     }
 

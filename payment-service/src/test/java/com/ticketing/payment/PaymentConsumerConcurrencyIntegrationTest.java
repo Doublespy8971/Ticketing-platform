@@ -18,6 +18,7 @@ import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -27,18 +28,23 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
+import org.springframework.kafka.listener.KafkaMessageListenerContainer;
+import org.springframework.kafka.listener.MessageListenerContainer;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -59,7 +65,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * sharing one order key remain strictly ordered on the same partition/thread.
  */
 @SpringBootTest
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PaymentConsumerConcurrencyIntegrationTest {
 
     static {
@@ -74,17 +80,20 @@ class PaymentConsumerConcurrencyIntegrationTest {
     private static final String ORDER_DLT = Topics.ORDER_EVENTS + "-" + CONSUMER_GROUP + "-dlt";
     private static final AtomicBoolean TOPICS_CREATED = new AtomicBoolean(false);
 
-    @Container
     static final PostgreSQLContainer<?> POSTGRES =
             new PostgreSQLContainer<>(DockerImageName.parse("postgres:16.4-alpine"))
                     .withDatabaseName("payment_concurrency_test_db")
                     .withUsername("ticketing")
                     .withPassword("ticketing_secret");
 
-    @Container
     static final KafkaContainer KAFKA =
             new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
                     .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+
+    static {
+        POSTGRES.start();
+        KAFKA.start();
+    }
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
@@ -189,6 +198,9 @@ class PaymentConsumerConcurrencyIntegrationTest {
     @Autowired
     private KafkaTemplate<String, String> kafkaTemplate;
 
+    @Autowired
+    private KafkaListenerEndpointRegistry listenerEndpointRegistry;
+
     @BeforeEach
     void resetState() {
         jdbcTemplate.execute("TRUNCATE TABLE payments, outbox_events, processed_events");
@@ -198,6 +210,8 @@ class PaymentConsumerConcurrencyIntegrationTest {
     @Test
     @DisplayName("Concurrency 4 processes 60 distinct orders across multiple threads and preserves per-key ordering")
     void concurrentConsumptionAcrossPartitionsWithPerKeyOrdering() throws Exception {
+        awaitAllFourConsumersAssigned();
+
         int orderCount = 60;
         List<UUID> orderIds = new ArrayList<>(orderCount);
         UUID eventId = UUID.randomUUID();
@@ -308,6 +322,42 @@ class PaymentConsumerConcurrencyIntegrationTest {
         ProducerRecord<String, String> rec = new ProducerRecord<>(Topics.ORDER_EVENTS, orderId.toString(), json);
         rec.headers().add(CorrelationConstants.KAFKA_HEADER, corrId.getBytes(StandardCharsets.UTF_8));
         kafkaTemplate.send(rec).get(10, TimeUnit.SECONDS);
+    }
+
+    private void awaitAllFourConsumersAssigned() throws InterruptedException {
+        awaitTrue(20_000, () -> {
+            for (MessageListenerContainer container : listenerEndpointRegistry.getListenerContainers()) {
+                if (container instanceof ConcurrentMessageListenerContainer<?, ?> concurrent
+                        && CONSUMER_GROUP.equals(concurrent.getGroupId())) {
+                    if (!concurrent.isRunning()) {
+                        return false;
+                    }
+                    List<? extends KafkaMessageListenerContainer<?, ?>> children = concurrent.getContainers();
+                    if (children.size() != 4) {
+                        return false;
+                    }
+                    Set<TopicPartition> totalAssigned = new HashSet<>();
+                    for (KafkaMessageListenerContainer<?, ?> child : children) {
+                        if (!child.isRunning()) {
+                            return false;
+                        }
+                        Collection<TopicPartition> assigned = child.getAssignedPartitions();
+                        if (assigned == null) {
+                            return false;
+                        }
+                        List<TopicPartition> orderPartitions = assigned.stream()
+                                .filter(tp -> Topics.ORDER_EVENTS.equals(tp.topic()))
+                                .toList();
+                        if (orderPartitions.isEmpty()) {
+                            return false;
+                        }
+                        totalAssigned.addAll(orderPartitions);
+                    }
+                    return totalAssigned.size() == 6;
+                }
+            }
+            return false;
+        });
     }
 
     private static void awaitTrue(long timeoutMs, BooleanSupplier condition) throws InterruptedException {

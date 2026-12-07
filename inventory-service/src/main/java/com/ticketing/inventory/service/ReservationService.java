@@ -23,6 +23,7 @@ import com.ticketing.inventory.domain.SeatRepository;
 import com.ticketing.inventory.idempotency.IdempotencyKeyRecord;
 import com.ticketing.inventory.idempotency.IdempotencyKeyRepository;
 import com.ticketing.inventory.redis.HoldOutcome;
+import com.ticketing.inventory.redis.RedisKeys;
 import com.ticketing.inventory.redis.RedisRewarmService;
 import com.ticketing.inventory.redis.RedisSeatGate;
 import com.ticketing.inventory.redis.RedisUnavailableException;
@@ -54,6 +55,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -76,9 +78,11 @@ public class ReservationService {
     private static final String METRIC_HOLD_REQUESTS = "inventory_hold_requests_total";
     private static final String METRIC_HOLD_DURATION = "inventory_hold_duration_seconds";
     private static final String METRIC_REDIS_COMPENSATIONS = "inventory_redis_compensations_total";
+    private static final String METRIC_REDIS_STALE_LOCK_RECONCILED = "inventory_redis_stale_lock_reconciled_total";
 
     private static final Set<String> OPEN_EVENT_STATUSES = Set.of("SCHEDULED", "ON_SALE");
     private static final Set<String> ACTIVE_RESERVATION_STATUSES = Set.of("HELD", "CONFIRMED");
+    private static final Set<String> TERMINAL_RELEASED_RESERVATION_STATUSES = Set.of("EXPIRED", "RELEASED");
 
     public record HoldExecutionResult(
             int httpStatus,
@@ -227,7 +231,8 @@ public class ReservationService {
                 // 4. Generate reservationId as UUIDv7 (orderId == reservationId)
                 UUID reservationId = UuidV7.generate();
 
-                // 5. Call RedisSeatGate.hold; on EVENT_NOT_CACHED call rewarmEvent once and retry once
+                // 5. Call RedisSeatGate.hold; on EVENT_NOT_CACHED call rewarmEvent once and retry once.
+                //    On SEAT_TAKEN while every loaded PG seat was AVAILABLE, reconcile stale EXPIRED/RELEASED locks and retry once.
                 HoldOutcome holdOutcome;
                 try {
                     holdOutcome = acquireRedisSeatHold(
@@ -237,6 +242,16 @@ public class ReservationService {
                             requestInstant.toEpochMilli(),
                             correlationId
                     );
+                    if (holdOutcome == HoldOutcome.SEAT_TAKEN) {
+                        holdOutcome = reconcileStaleLocksAndRetryHold(
+                                eventId,
+                                requestedSeatIds,
+                                loadedSeats,
+                                reservationId,
+                                requestInstant.toEpochMilli(),
+                                correlationId
+                        );
+                    }
                 } catch (RedisUnavailableException ex) {
                     if (!ex.isCompensationAttempted()) {
                         redisSeatGate.bestEffortRelease(eventId, requestedSeatIds, reservationId);
@@ -394,6 +409,66 @@ public class ReservationService {
             }
         }
         return outcome;
+    }
+
+    private HoldOutcome reconcileStaleLocksAndRetryHold(
+            UUID eventId,
+            List<UUID> requestedSeatIds,
+            List<SeatRecord> loadedSeats,
+            UUID reservationId,
+            long nowEpochMs,
+            String correlationId) {
+        for (SeatRecord seat : loadedSeats) {
+            if (!"AVAILABLE".equals(seat.status())) {
+                return HoldOutcome.SEAT_TAKEN;
+            }
+        }
+
+        Map<UUID, String> seatHolders = redisSeatGate.getSeatHolders(eventId, requestedSeatIds);
+        if (seatHolders.isEmpty()) {
+            return HoldOutcome.SEAT_TAKEN;
+        }
+
+        Map<UUID, List<UUID>> seatsByHolder = new LinkedHashMap<>();
+        for (UUID seatId : requestedSeatIds) {
+            String rawHolder = seatHolders.get(seatId);
+            if (rawHolder == null || RedisKeys.SOLD_MARKER.equals(rawHolder)) {
+                continue;
+            }
+            UUID holderReservationId = parseUuidOrNull(rawHolder);
+            if (holderReservationId != null) {
+                seatsByHolder.computeIfAbsent(holderReservationId, ignored -> new ArrayList<>()).add(seatId);
+            }
+        }
+        if (seatsByHolder.isEmpty()) {
+            return HoldOutcome.SEAT_TAKEN;
+        }
+
+        Map<UUID, String> holderStatuses = reservationRepository.findStatusesByIds(seatsByHolder.keySet());
+        long totalReleased = 0L;
+        for (Map.Entry<UUID, List<UUID>> entry : seatsByHolder.entrySet()) {
+            UUID holderReservationId = entry.getKey();
+            String pgStatus = holderStatuses.get(holderReservationId);
+            if (pgStatus != null && TERMINAL_RELEASED_RESERVATION_STATUSES.contains(pgStatus)) {
+                totalReleased += redisSeatGate.release(eventId, entry.getValue(), holderReservationId);
+            }
+        }
+        if (totalReleased <= 0L) {
+            return HoldOutcome.SEAT_TAKEN;
+        }
+
+        recordStaleLockReconciled();
+        log.info("Reconciled {} stale Redis seat lock(s) for AVAILABLE seats: eventId={}, reservationId={}, correlationId={}; retrying Redis hold once",
+                totalReleased, eventId, reservationId, correlationId);
+        return acquireRedisSeatHold(eventId, requestedSeatIds, reservationId, nowEpochMs, correlationId);
+    }
+
+    private static UUID parseUuidOrNull(String raw) {
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     private ReservationResponse executeHoldTransaction(
@@ -709,6 +784,15 @@ public class ReservationService {
     private void recordCompensation() {
         if (meterRegistry != null) {
             Counter.builder(METRIC_REDIS_COMPENSATIONS)
+                    .tag("service", SERVICE_NAME)
+                    .register(meterRegistry)
+                    .increment();
+        }
+    }
+
+    private void recordStaleLockReconciled() {
+        if (meterRegistry != null) {
+            Counter.builder(METRIC_REDIS_STALE_LOCK_RECONCILED)
                     .tag("service", SERVICE_NAME)
                     .register(meterRegistry)
                     .increment();

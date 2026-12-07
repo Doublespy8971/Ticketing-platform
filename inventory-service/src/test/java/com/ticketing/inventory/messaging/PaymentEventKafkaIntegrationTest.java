@@ -64,6 +64,8 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.listener.MessageListenerContainer;
+import com.ticketing.inventory.InventoryTestContainers;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -72,9 +74,6 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
@@ -107,14 +106,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class PaymentEventKafkaIntegrationTest {
-
-    static {
-        if (System.getProperty("api.version") == null) {
-            System.setProperty("api.version", "1.44");
-        }
-    }
 
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
     private static final String PAYMENT_RETRY_0_TOPIC = TicketingRetryTopicNamesProviderFactory.retryTopicName(
@@ -124,23 +117,11 @@ class PaymentEventKafkaIntegrationTest {
     private static final String PAYMENT_DLT_TOPIC = TicketingRetryTopicNamesProviderFactory.dltTopicName(
             Topics.PAYMENT_EVENTS, PaymentEventService.CONSUMER_GROUP);
 
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES =
-            new PostgreSQLContainer<>(DockerImageName.parse("postgres:16.4-alpine"))
-                    .withDatabaseName("inventory_kafka_test_db")
-                    .withUsername("ticketing")
-                    .withPassword("ticketing_secret");
+    static final PostgreSQLContainer<?> POSTGRES = InventoryTestContainers.postgres();
 
-    @Container
-    @SuppressWarnings("resource")
-    static final GenericContainer<?> REDIS =
-            new GenericContainer<>(DockerImageName.parse("redis:7.4.1-alpine"))
-                    .withExposedPorts(6379);
+    static final GenericContainer<?> REDIS = InventoryTestContainers.redis();
 
-    @Container
-    static final KafkaContainer KAFKA =
-            new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
-                    .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+    static final KafkaContainer KAFKA = InventoryTestContainers.kafka();
 
     private static KafkaProducer<String, String> testProducer;
     private static KafkaListenerEndpointRegistry staticListenerRegistry;
@@ -148,7 +129,7 @@ class PaymentEventKafkaIntegrationTest {
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
-        provisionTopics(KAFKA.getBootstrapServers());
+        InventoryTestContainers.ensureTopicsProvisioned();
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);

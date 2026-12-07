@@ -1,0 +1,28 @@
+# Trivy ignore rules — strictly limited to CVEs whose ONLY upstream fix requires
+# a breaking major framework migration (Spring Boot 4.x / Spring Framework 7.x) AND
+# where codebase inspection proves the vulnerable feature/code path is not used.
+# Never add patchable CVEs here; fix them by upgrading dependencies or base images.
+vulnerabilities:
+  - id: CVE-2026-47884
+    statement: >-
+      Spring Framework 6.2.19 (spring-webmvc); upstream fix is Spring Framework 7.0.9+
+      (requires breaking Spring Boot 4.x migration). Affects XsltView template path handling;
+      verified zero XsltView/XSLT usage across all modules (pure JSON @RestController APIs).
+    expired_at: 2027-06-07
+
+  - id: CVE-2026-47890
+    statement: >-
+      Spring Framework 6.2.19 (spring-webmvc / spring-webflux); upstream fix is Spring Framework
+      7.0.9+ (requires breaking Spring Boot 4.x migration). Affects Server-Sent Events (SSE)
+      streaming with views; verified zero SseEmitter, ServerSentEvent, or text/event-stream usage
+      across all services.
+    expired_at: 2027-06-07
+
+  - id: CVE-2026-47892
+    statement: >-
+      Spring Framework 6.2.19 (spring-webflux); upstream fix is Spring Framework 7.0.9+
+      (requires breaking Spring Boot 4.x migration). Affects WebFlux Functional Endpoints
+      (RouterFunction / RequestPredicates header predicates); verified gateway-service uses
+      Spring Cloud Gateway RouteLocatorBuilder path/method predicates and @RestController only,
+      with zero RouterFunction or RequestPredicates usage.
+    expired_at: 2027-06-07

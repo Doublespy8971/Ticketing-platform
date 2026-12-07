@@ -24,7 +24,6 @@ metadata:
     app.kubernetes.io/name: order-service
     app.kubernetes.io/part-of: ticketing-platform
 spec:
-  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: order-service
@@ -40,6 +39,14 @@ spec:
     spec:
       serviceAccountName: order-service
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: order-service
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -92,6 +99,10 @@ spec:
           env:
             - name: SERVER_PORT
               value: "8082"
+            - name: SERVER_SHUTDOWN
+              value: "graceful"
+            - name: SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE
+              value: "25s"
             - name: POSTGRES_URL
               value: "jdbc:postgresql://postgres-order.ticketing.svc.cluster.local:5432/order_db"
             - name: POSTGRES_USER
@@ -167,6 +178,10 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           volumeMounts:
             - name: tmp
               mountPath: /tmp

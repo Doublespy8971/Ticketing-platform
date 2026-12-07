@@ -47,6 +47,38 @@ configMapGenerator:
 patches:
   - path: patches/gateway-local.yaml
   - target:
+      group: autoscaling
+      version: v2
+      kind: HorizontalPodAutoscaler
+    patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: unused
+  - target:
+      group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      name: gateway-service
+    patch: |-
+      $patch: delete
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: gateway-service
+  - target:
+      group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      name: order-service
+    patch: |-
+      $patch: delete
+      apiVersion: policy/v1
+      kind: PodDisruptionBudget
+      metadata:
+        name: order-service
+  - target:
       kind: Deployment
     patch: |-
       - op: add

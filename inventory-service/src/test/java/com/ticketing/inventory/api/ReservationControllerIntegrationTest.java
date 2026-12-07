@@ -35,6 +35,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import com.ticketing.inventory.InventoryTestContainers;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -42,9 +44,6 @@ import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
 import java.time.Duration;
@@ -75,26 +74,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class ReservationControllerIntegrationTest {
 
-        static {
-                if (System.getProperty("api.version") == null) {
-                        System.setProperty("api.version", "1.44");
-                }
-        }
+        static final PostgreSQLContainer<?> POSTGRES = InventoryTestContainers.postgres();
 
-        @Container
-        static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>(
-                        DockerImageName.parse("postgres:16.4-alpine"))
-                        .withDatabaseName("inventory_test_db")
-                        .withUsername("ticketing")
-                        .withPassword("ticketing_secret");
-
-        @Container
-        @SuppressWarnings("resource")
-        static final GenericContainer<?> REDIS = new GenericContainer<>(DockerImageName.parse("redis:7.4.1-alpine"))
-                        .withExposedPorts(6379);
+        static final GenericContainer<?> REDIS = InventoryTestContainers.redis();
 
         @DynamicPropertySource
         static void configureProperties(DynamicPropertyRegistry registry) {
@@ -1441,6 +1426,51 @@ class ReservationControllerIntegrationTest {
                         reservationService.setAfterRedisHoldHook(null);
                         pool.shutdownNow();
                 }
+        }
+
+        @Test
+        void staleExpiredRedisLockForAvailableSeat_reconciledTo201Created() throws Exception {
+                UUID eventId = UUID.randomUUID();
+                UUID seatId = UUID.randomUUID();
+                UUID expiredReservationId = UUID.randomUUID();
+                Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+
+                seedOpenEventWithSeats(eventId, List.of(seat(seatId, eventId, "A", "1", "1", 20000L, "AVAILABLE")), true);
+                transactionTemplate.executeWithoutResult(status -> reservationRepository.insert(
+                                new ReservationRecord(
+                                                expiredReservationId, eventId, UUID.randomUUID(), "EXPIRED",
+                                                20000L, "USD", now.minusSeconds(620), now.minusSeconds(20), null,
+                                                null, now.minusSeconds(1), now.minusSeconds(1)),
+                                List.of(new ReservationItemRecord(
+                                                UUID.randomUUID(), expiredReservationId, eventId, seatId,
+                                                "A", "1", "1", 20000L, "EXPIRED",
+                                                now.minusSeconds(620), now.minusSeconds(1)))));
+
+                // Simulate post-commit Redis release lag: stale EXPIRED reservationId still holds the Redis seat key
+                stringRedisTemplate.opsForValue().set(
+                                RedisKeys.seatKey(eventId, seatId),
+                                expiredReservationId.toString(),
+                                Duration.ofSeconds(60));
+
+                assertThat(reservationRepository.findStatusesByIds(List.of(expiredReservationId, UUID.randomUUID())))
+                                .containsExactlyEntriesOf(Map.of(expiredReservationId, "EXPIRED"));
+                assertThat(reservationRepository.findStatusesByIds(List.of())).isEmpty();
+
+                String reqJson = objectMapper.writeValueAsString(new CreateReservationRequest(eventId, List.of(seatId)));
+                MvcResult res = mockMvc.perform(post("/api/v1/reservations")
+                                .header(CorrelationConstants.USER_ID_HEADER, UUID.randomUUID().toString())
+                                .header(ReservationController.IDEMPOTENCY_KEY_HEADER, UUID.randomUUID().toString())
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(reqJson))
+                                .andReturn();
+
+                assertThat(res.getResponse().getStatus()).isEqualTo(201);
+                JsonNode body = objectMapper.readTree(res.getResponse().getContentAsString());
+                String newReservationId = body.get("reservationId").asText();
+                assertThat(stringRedisTemplate.opsForValue().get(RedisKeys.seatKey(eventId, seatId)))
+                                .isEqualTo(newReservationId);
+                assertThat(meterRegistry.get("inventory_redis_stale_lock_reconciled_total")
+                                .tag("service", "inventory-service").counter().count()).isGreaterThanOrEqualTo(1.0);
         }
 
         // -------------------------------------------------------------------------

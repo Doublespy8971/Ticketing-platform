@@ -58,6 +58,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.MessageListenerContainer;
+import com.ticketing.order.OrderTestContainers;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -65,9 +67,6 @@ import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
@@ -97,14 +96,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @SpringBootTest
 @AutoConfigureMockMvc
-@Testcontainers
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class OrderSagaKafkaIntegrationTest {
-
-    static {
-        if (System.getProperty("api.version") == null) {
-            System.setProperty("api.version", "1.44");
-        }
-    }
 
     private static final String INVENTORY_CG = TicketingRetryTopicNamesProviderFactory.ORDER_SERVICE_INVENTORY_CG;
     private static final String PAYMENT_CG = TicketingRetryTopicNamesProviderFactory.ORDER_SERVICE_PAYMENT_CG;
@@ -117,24 +110,15 @@ class OrderSagaKafkaIntegrationTest {
     private static final String PAYMENT_RETRY_1 = Topics.PAYMENT_EVENTS + "-" + PAYMENT_CG + "-retry-1";
     private static final String PAYMENT_DLT = Topics.PAYMENT_EVENTS + "-" + PAYMENT_CG + "-dlt";
 
-    private static final AtomicBoolean TOPICS_CREATED = new AtomicBoolean(false);
     private static final AtomicBoolean SCHEMA_MIGRATED = new AtomicBoolean(false);
 
-    @Container
-    static final PostgreSQLContainer<?> POSTGRES =
-            new PostgreSQLContainer<>(DockerImageName.parse("postgres:16.4-alpine"))
-                    .withDatabaseName("order_saga_test_db")
-                    .withUsername("ticketing")
-                    .withPassword("ticketing_secret");
+    static final PostgreSQLContainer<?> POSTGRES = OrderTestContainers.postgres();
 
-    @Container
-    static final KafkaContainer KAFKA =
-            new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"))
-                    .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+    static final KafkaContainer KAFKA = OrderTestContainers.kafka();
 
     @DynamicPropertySource
     static void configureProperties(DynamicPropertyRegistry registry) {
-        ensureTopicsCreated();
+        OrderTestContainers.ensureTopicsProvisioned();
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
@@ -145,30 +129,6 @@ class OrderSagaKafkaIntegrationTest {
         registry.add("ticketing.consumer.retry.multiplier", () -> "2.0");
         registry.add("ticketing.consumer.retry.max-interval-ms", () -> "1500");
         registry.add("spring.kafka.listener.auto-startup", () -> "true");
-    }
-
-    private static void ensureTopicsCreated() {
-        if (!TOPICS_CREATED.compareAndSet(false, true)) {
-            return;
-        }
-        Properties adminProps = new Properties();
-        adminProps.put(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
-        try (AdminClient admin = AdminClient.create(adminProps)) {
-            List<NewTopic> topics = List.of(
-                    new NewTopic(Topics.INVENTORY_EVENTS, 6, (short) 1),
-                    new NewTopic(INVENTORY_RETRY_0, 6, (short) 1),
-                    new NewTopic(INVENTORY_RETRY_1, 6, (short) 1),
-                    new NewTopic(INVENTORY_DLT, 3, (short) 1),
-                    new NewTopic(Topics.PAYMENT_EVENTS, 6, (short) 1),
-                    new NewTopic(PAYMENT_RETRY_0, 6, (short) 1),
-                    new NewTopic(PAYMENT_RETRY_1, 6, (short) 1),
-                    new NewTopic(PAYMENT_DLT, 3, (short) 1),
-                    new NewTopic(Topics.ORDER_EVENTS, 6, (short) 1)
-            );
-            admin.createTopics(topics).all().get(30, TimeUnit.SECONDS);
-        } catch (Exception ex) {
-            throw new IllegalStateException("Failed to create Kafka topics for test", ex);
-        }
     }
 
     @Autowired
@@ -209,7 +169,7 @@ class OrderSagaKafkaIntegrationTest {
 
     @BeforeAll
     static void beforeAll() {
-        ensureTopicsCreated();
+        OrderTestContainers.ensureTopicsProvisioned();
     }
 
     @BeforeEach

@@ -25,7 +25,6 @@ metadata:
     app.kubernetes.io/name: gateway-service
     app.kubernetes.io/part-of: ticketing-platform
 spec:
-  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: gateway-service
@@ -41,6 +40,14 @@ spec:
     spec:
       serviceAccountName: gateway-service
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway-service
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -59,6 +66,10 @@ spec:
           env:
             - name: SERVER_PORT
               value: "8080"
+            - name: SERVER_SHUTDOWN
+              value: "graceful"
+            - name: SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE
+              value: "25s"
             - name: SPRING_PROFILES_ACTIVE
               value: "prod"
             - name: REDIS_HOST
@@ -130,6 +141,10 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
           volumeMounts:
             - name: tmp
               mountPath: /tmp
