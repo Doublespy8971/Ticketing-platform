@@ -31,7 +31,7 @@ jobs:
           cache: maven
 
       - name: Run Maven tests (all non-e2e modules)
-        run: mvn -B test
+        run: mvn -B -Daether.connector.http.retryHandler.count=5 test
 
       - name: Upload Surefire reports on failure
         if: failure()
@@ -171,7 +171,7 @@ jobs:
           cache: maven
 
       - name: Populate local Maven cache for multi-module POM resolution
-        run: mvn -B -DskipTests install
+        run: mvn -B -Daether.connector.http.retryHandler.count=5 -DskipTests install
 
       - name: Trivy repository filesystem vulnerability scan
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
