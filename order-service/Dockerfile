@@ -1,4 +1,4 @@
-FROM maven:3.10.0-eclipse-temurin-27-alpine AS build
+FROM maven:3.9.9-eclipse-temurin-21-alpine AS build
 WORKDIR /workspace
 
 # Copy root and module POMs to allow reactor resolution
@@ -24,6 +24,7 @@ RUN --mount=type=cache,target=/root/.m2 mvn -pl order-service -am clean package 
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
 
+ARG ALPINE_PATCH_DAY=default
 RUN apk upgrade --no-cache && \
     addgroup -S -g 10001 app && \
     adduser -S -u 10001 -G app -s /sbin/nologin app
