@@ -21,7 +21,7 @@ COPY order-service order-service
 RUN --mount=type=cache,target=/root/.m2 mvn -pl order-service -am clean package -DskipTests -B && \
     cp /workspace/order-service/target/order-service-*.jar /app.jar
 
-FROM eclipse-temurin:21-jre-alpine
+FROM eclipse-temurin:25-jre-alpine
 WORKDIR /app
 
 RUN apk upgrade --no-cache && \
