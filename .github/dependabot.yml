@@ -8,6 +8,21 @@ updates:
       time: '04:00'
       timezone: UTC
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: org.springframework.boot:spring-boot-starter-parent
+        update-types:
+          - version-update:semver-major
+      - dependency-name: org.springframework.cloud:spring-cloud-dependencies
+        update-types:
+          - version-update:semver-major
+    groups:
+      jjwt:
+        patterns:
+          - 'io.jsonwebtoken:*'
+      maven-minor-and-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: gomod
     directory: /notification-service
@@ -16,7 +31,12 @@ updates:
       day: monday
       time: '04:00'
       timezone: UTC
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: /
@@ -25,49 +45,34 @@ updates:
       day: monday
       time: '04:00'
       timezone: UTC
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 2
+    groups:
+      github-actions:
+        patterns:
+          - '*'
 
   - package-ecosystem: docker
-    directory: /gateway-service
+    directories:
+      - /gateway-service
+      - /inventory-service
+      - /order-service
+      - /payment-service
+      - /notification-service
     schedule:
       interval: weekly
       day: monday
       time: '04:00'
       timezone: UTC
-    open-pull-requests-limit: 3
-
-  - package-ecosystem: docker
-    directory: /inventory-service
-    schedule:
-      interval: weekly
-      day: monday
-      time: '04:00'
-      timezone: UTC
-    open-pull-requests-limit: 3
-
-  - package-ecosystem: docker
-    directory: /order-service
-    schedule:
-      interval: weekly
-      day: monday
-      time: '04:00'
-      timezone: UTC
-    open-pull-requests-limit: 3
-
-  - package-ecosystem: docker
-    directory: /payment-service
-    schedule:
-      interval: weekly
-      day: monday
-      time: '04:00'
-      timezone: UTC
-    open-pull-requests-limit: 3
-
-  - package-ecosystem: docker
-    directory: /notification-service
-    schedule:
-      interval: weekly
-      day: monday
-      time: '04:00'
-      timezone: UTC
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: eclipse-temurin
+        update-types:
+          - version-update:semver-major
+      - dependency-name: maven
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+    groups:
+      docker-base-images:
+        patterns:
+          - '*'
